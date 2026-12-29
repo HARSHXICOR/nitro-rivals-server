@@ -11,6 +11,8 @@ const WS_PORT := 47780
 const DISCOVERY := 47778
 const MAX_ROOMS := 60
 const MAX_PLAYERS := 8
+const HOLD := 20000 ## ms a dropped player's place in a running race is kept
+const SILENT := 6000 ## ms without a packet before a racing player counts as dropped
 const BODY := 28 ## bytes per car state
 const MAX_V := 135.0
 const NAMES := ["Blaze", "Viper", "Nova", "Ghost", "Raptor", "Storm", "Falcon", "Onyx"]
@@ -104,11 +106,17 @@ func _process(dt: float) -> void:
 		for k in clients: clients[k].bucket = minf(clients[k].bucket + slow * 40.0, 80.0)
 		slow = 0.0
 		for c in rooms.keys():
-			if rooms[c].players.is_empty():
-				if now() - int(rooms[c].t) > 120000: rooms.erase(c)
-			else: _tick_room(rooms[c])
+			var r: Dictionary = rooms[c]
+			for pid in r.held.keys():
+				if now() > int(r.held[pid].until):
+					var sl: int = r.held[pid].slot
+					r.held.erase(pid); _mark_gone(r, sl)
+			if r.players.is_empty() and r.held.is_empty():
+				if r.state != "lobby" or now() - int(r.t) > 120000: rooms.erase(c)
+			else: _tick_room(r)
 		for k in clients.keys(): # connection is dead but was never closed
-			if now() - int(clients[k].seen) > 180000: _kick(k)
+			var racing: bool = rooms.get(clients[k].room, {}).get("state", "") == "race"
+			if now() - int(clients[k].seen) > (SILENT if racing else 180000): _kick(k)
 
 func _packet(k: int, b: PackedByteArray) -> void:
 	if b.size() < 2 or b.size() > 4096: return
@@ -158,7 +166,7 @@ func _msg(k: int, d: Dictionary) -> void:
 			while code == "" or rooms.has(code):
 				code = ""
 				for i in 4: code += "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"[rng.randi() % 32]
-			var q := {code = code, name = clean(d.get("name"), 20, c.name + "'s room"), host = k, players = {}, map = _map(d.get("map", 0)), laps = clampi(int(d.get("laps", 2)), 1, 5), bots = clampi(int(d.get("bots", 0)), 0, 7), max = clampi(int(d.get("max", 8)), 2, MAX_PLAYERS), public = bool(d.get("public", true)), state = "lobby", go = 0, t = now(), states = {}, slots = [], results = []}
+			var q := {code = code, name = clean(d.get("name"), 20, c.name + "'s room"), host = k, players = {}, map = _map(d.get("map", 0)), laps = clampi(int(d.get("laps", 2)), 1, 5), bots = clampi(int(d.get("bots", 0)), 0, 7), max = clampi(int(d.get("max", 8)), 2, MAX_PLAYERS), public = bool(d.get("public", true)), state = "lobby", go = 0, t = now(), states = {}, slots = [], results = [], held = {}, last = []}
 			rooms[code] = q
 			_enter(k, q)
 		"join":
@@ -169,6 +177,10 @@ func _msg(k: int, d: Dictionary) -> void:
 			else:
 				_leave(k); _enter(k, q)
 		"leave": _leave(k)
+		"rejoin":
+			var q: Dictionary = rooms.get(str(d.get("code", "")), {})
+			if q.is_empty(): send(k, {t = "err", m = "That race is over"})
+			else: _rejoin(k, q)
 		"ready":
 			if not r.is_empty() and r.state == "lobby":
 				r.players[k].ready = bool(d.get("on", false)); _push(r)
@@ -182,7 +194,7 @@ func _msg(k: int, d: Dictionary) -> void:
 				_start(r)
 		"loaded":
 			if not r.is_empty() and r.state == "loading": r.players[k].loaded = true; _check_loaded(r)
-		"finish": if not r.is_empty(): _finish(r, k, int(d.get("slot", -1)))
+		"finish": if not r.is_empty(): _finish(r, k, int(d.get("slot", -1)), int(d.get("ms", 0)))
 		"hit": if not r.is_empty(): _hit(r, k, int(d.get("by", -1)), int(d.get("slot", -1)))
 		"emote": if not r.is_empty(): cast(r, {t = "emote", name = c.name, e = clampi(int(d.get("e", 0)), 0, 5)})
 		"ping": send(k, {t = "pong", c = int(d.get("c", 0)), s = now()})
@@ -209,18 +221,60 @@ func _leave(k: int, dropped := false) -> void:
 	c.room = ""
 	if r.is_empty(): return
 	var slot: int = r.players[k].slot
+	if dropped and slot >= 0 and c.pid != "" and r.state in ["race", "loading"]: # keep the place for a while
+		r.held[c.pid] = {slot = slot, until = now() + HOLD, p = r.players[k]}
+		var alone: bool = r.players.size() == 1
+		for s in r.slots:
+			if s.slot == slot or (alone and s.bot): s.lost = maxi(now() - int(r.go), 1)
+		r.players.erase(k); r.states.erase(slot)
+		if alone: return
+		if r.host == k: r.host = r.players.keys()[0]
+		cast(r, {t = "away", slot = slot, on = true})
+		if r.state == "loading": _check_loaded(r)
+		_push(r)
+		return
 	r.players.erase(k)
 	if r.players.is_empty():
 		if dropped and r.state == "lobby": r.t = now() # keep the code alive while the host reconnects
-		else: rooms.erase(r.code)
+		elif r.held.is_empty(): rooms.erase(r.code)
 		return
 	if r.host == k: r.host = r.players.keys()[0] # the new host also takes over the bots
-	if r.state != "lobby" and slot >= 0:
-		r.states.erase(slot)
-		cast(r, {t = "gone", slot = slot})
-		for s in r.slots:
-			if s.slot == slot: s.gone = true
-		if r.state == "loading": _check_loaded(r)
+	if r.state != "lobby" and slot >= 0: _mark_gone(r, slot)
+	_push(r)
+
+func _mark_gone(r: Dictionary, slot: int) -> void:
+	r.states.erase(slot)
+	for s in r.slots:
+		if s.slot == slot: s.gone = true
+	if r.players.is_empty(): return
+	cast(r, {t = "gone", slot = slot})
+	if r.state == "loading": _check_loaded(r)
+	elif r.state == "race" and r.first > 0: _maybe_end(r)
+
+## A player whose connection died mid-race is back on a new connection.
+func _rejoin(k: int, r: Dictionary) -> void:
+	var c: Dictionary = clients[k]
+	if c.pid == "": return
+	for q in r.players.keys(): # the old connection has not timed out yet
+		if q != k and clients[q].pid == c.pid: _kick(q)
+	var h: Dictionary = r.held.get(c.pid, {})
+	if h.is_empty():
+		if r.state != "lobby": send(k, {t = "err", m = "You were away too long"}); return
+		_leave(k); _enter(k, r) # the race ended meanwhile
+		if not r.last.is_empty(): send(k, {t = "results", list = r.last})
+		return
+	r.held.erase(c.pid)
+	c.room = r.code
+	h.p.loaded = false
+	r.players[k] = h.p
+	if r.players.size() == 1: r.host = k
+	_slot(r, h.slot).id = str(k)
+	var away := []
+	for q in r.held.values(): away.append(q.slot)
+	send(k, {t = "back", at = r.go if r.state == "race" else 0, host = r.host == k, away = away,
+		done = r.results.map(func(e: Dictionary) -> Dictionary: return {slot = e.slot, time = e.time}),
+		gone = r.slots.filter(func(s: Dictionary) -> bool: return s.gone).map(func(s: Dictionary) -> int: return s.slot)})
+	cast(r, {t = "away", slot = h.slot, on = false}, k)
 	_push(r)
 
 func _push(r: Dictionary) -> void:
@@ -231,7 +285,7 @@ func _push(r: Dictionary) -> void:
 	cast(r, {t = "room", code = r.code, name = r.name, players = pl, map = r.map, laps = r.laps, bots = r.bots, max = r.max, state = r.state})
 
 func _start(r: Dictionary) -> void:
-	r.slots = []; r.states = {}; r.results = []; r.dist = {}
+	r.slots = []; r.states = {}; r.results = []; r.dist = {}; r.at = {}; r.held = {}
 	var s := 0
 	for k in r.players:
 		var p: Dictionary = r.players[k]
@@ -266,24 +320,29 @@ func _slot(r: Dictionary, i: int) -> Dictionary:
 func _owns(r: Dictionary, k: int, s: Dictionary) -> bool:
 	return not s.is_empty() and (s.id == str(k) or (s.bot and r.host == k))
 
-func _finish(r: Dictionary, k: int, slot: int) -> void:
+func _finish(r: Dictionary, k: int, slot: int, claimed := 0) -> void:
 	var s := _slot(r, slot)
 	if r.state != "race" or not _owns(r, k, s) or s.done: return
 	var tm: int = now() - int(r.go)
+	if s.get("lost", 0) > 0 and claimed >= s.lost and claimed < tm: tm = claimed # crossed the line while offline
 	if tm < 15000: return # nobody can finish that fast
 	s.done = true
 	r.results.append({slot = slot, name = s.name, car = s.car, time = tm, bot = s.bot})
-	cast(r, {t = "fin", slot = slot, time = tm, pos = r.results.size()})
+	cast(r, {t = "fin", slot = slot, time = tm, pos = 1 + r.results.filter(func(e: Dictionary) -> bool: return e.time < tm).size()})
 	if not s.bot and r.first == 0: r.first = now()
+	_maybe_end(r)
+
+func _maybe_end(r: Dictionary) -> void:
 	for q in r.slots:
 		if not q.bot and not q.gone and not q.done: return
 	_end(r)
 
 func _end(r: Dictionary) -> void:
+	r.results.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return a.time < b.time)
 	var rest: Array = r.slots.filter(func(s: Dictionary) -> bool: return not s.done and not s.gone)
 	rest.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return r.dist.get(a.slot, 0.0) > r.dist.get(b.slot, 0.0))
 	for s in rest: r.results.append({slot = s.slot, name = s.name, car = s.car, time = 0, bot = s.bot})
-	r.state = "lobby"
+	r.state = "lobby"; r.last = r.results; r.held = {}; r.t = now()
 	for k in r.players: r.players[k].ready = false
 	cast(r, {t = "results", list = r.results})
 	_push(r)
@@ -308,8 +367,9 @@ func _state(k: int, b: PackedByteArray) -> void:
 		var x := b.decode_float(o + 9)
 		var v := b.decode_half(o + 17)
 		if not is_finite(d) or not is_finite(x) or absf(x) > 12.0 or absf(v) > MAX_V: continue
-		if r.dist.has(s.slot) and d - r.dist[s.slot] > 90.0: continue # teleport
-		r.dist[s.slot] = d
+		var gap: float = (now() - int(r.at.get(s.slot, now()))) * 0.001
+		if r.dist.has(s.slot) and d - r.dist[s.slot] > 90.0 + MAX_V * gap: continue # teleport
+		r.dist[s.slot] = d; r.at[s.slot] = now()
 		r.states[s.slot] = b.slice(o, o + BODY)
 
 func _relay(r: Dictionary) -> void:
