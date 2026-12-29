@@ -22,6 +22,10 @@ const PAINTS := [Color(0.78, 0.02, 0.02), Color(0.80, 0.22, 0.01), Color(0.82, 0
 static func get_car(i: int) -> Dictionary:
 	return LIST[posmod(i, LIST.size())]
 
+## Top speed in game units (m/s) without nitro.
+static func vmax(i: int) -> float:
+	return lerpf(62.0, 90.0, (get_car(i).speed - 0.5) * 2.0)
+
 static func paint(car: int, c: int) -> Color:
 	return PAINTS[c] if c >= 0 and c < PAINTS.size() else get_car(car).col
 
