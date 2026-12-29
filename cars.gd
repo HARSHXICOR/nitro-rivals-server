@@ -26,6 +26,14 @@ static func get_car(i: int) -> Dictionary:
 static func vmax(i: int) -> float:
 	return lerpf(62.0, 90.0, (get_car(i).speed - 0.5) * 2.0)
 
+## One number for the menus, 0-1000.
+static func rating(i: int) -> int:
+	var c := get_car(i)
+	return int(round((c.speed * 0.35 + c.accel * 0.25 + c.grip * 0.2 + c.nitro * 0.2) * 1000.0))
+
+static func thumb(i: int) -> Texture2D:
+	return load("res://assets/ui/car_%s.png" % get_car(i).id)
+
 static func paint(car: int, c: int) -> Color:
 	return PAINTS[c] if c >= 0 and c < PAINTS.size() else get_car(car).col
 

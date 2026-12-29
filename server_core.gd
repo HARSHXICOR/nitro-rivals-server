@@ -15,6 +15,8 @@ const SESSION := 1800000 ## ms an unused session token stays valid
 const HOLD := 45000 ## ms a dropped player's place in a running race is kept
 const SILENT := 6000 ## ms without a packet before a racing player counts as dropped
 const BODY := 28 ## bytes per car state
+const QUICK := 15000 ## ms a quick race waits for more players
+const QUICK_CARS := 6 ## AI drivers fill a quick race up to this many
 const NAMES := ["Blaze", "Viper", "Nova", "Ghost", "Raptor", "Storm", "Falcon", "Onyx"]
 
 var peers: Array[MultiplayerPeer] = []
@@ -116,8 +118,8 @@ func cast(r: Dictionary, d: Dictionary, except := -1) -> void:
 		if k != except: send(k, d)
 
 func _join_server(key: int) -> void:
-	clients[key] = {name = "Racer", car = 0, color = -1, pid = "", ses = "", room = "", bucket = 60.0, seen = now(), rtt = [], ping_at = 0, ping_n = 0}
-	send(key, {t = "hi", id = str(key), v = 1})
+	clients[key] = {name = "Racer", car = 0, color = -1, pid = "", ses = "", fid = "", room = "", bucket = 60.0, seen = now(), rtt = [], ping_at = 0, ping_n = 0}
+	send(key, {t = "hi", id = str(key), v = 2})
 
 func _drop(key: int) -> void:
 	if not clients.has(key): return
@@ -217,10 +219,12 @@ func _msg(k: int, d: Dictionary) -> void:
 			if int(d.get("sv", 0)) >= 2: # session tokens issued here; older apps send an id of their own
 				if c.ses == "": _session(k, str(d.get("token", "")).left(64))
 			else: c.pid = ("old:" + str(d.get("pid", "")).left(24)) if str(d.get("pid", "")) != "" else ""
+			var fk := str(d.get("key", "")) # private to that phone; only its hash is ever passed on
+			c.fid = ("friend:" + fk).sha256_text().left(16) if fk.length() >= 32 and fk.length() <= 64 else ""
 			c.car = clampi(int(d.get("car", 0)), 0, Cars.LIST.size() - 1)
 			c.color = clampi(int(d.get("color", -1)), -1, Cars.PAINTS.size() - 1)
 			if not r.is_empty() and r.state == "lobby":
-				r.players[k].merge({name = c.name, car = c.car, color = c.color}, true)
+				r.players[k].merge({name = c.name, car = c.car, color = c.color, fid = c.fid}, true)
 				_push(r)
 		"list":
 			var out := []
@@ -230,21 +234,20 @@ func _msg(k: int, d: Dictionary) -> void:
 			send(k, {t = "rooms", rooms = out})
 		"create":
 			if rooms.size() >= MAX_ROOMS: send(k, {t = "err", m = "Server is full"}); return
-			_leave(k)
-			var code := ""
-			while code == "" or rooms.has(code):
-				code = ""
-				for i in 4: code += "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"[rng.randi() % 32]
-			var q := {code = code, name = clean(d.get("name"), 20, c.name + "'s room"), host = k, players = {}, map = _map(d.get("map", 0)), laps = clampi(int(d.get("laps", 2)), 1, 5), bots = clampi(int(d.get("bots", 0)), 0, 7), max = clampi(int(d.get("max", 8)), 2, MAX_PLAYERS), public = bool(d.get("public", true)), state = "lobby", go = 0, t = now(), states = {}, slots = [], results = [], held = {}, last = []}
-			rooms[code] = q; want_track(q.map)
-			_enter(k, q)
+			d.erase("quick"); _leave(k); _enter(k, _create(c, d))
+		"quick": # join a quick race that is still waiting, or open one
+			for q in rooms.values():
+				if q.quick and q.state == "lobby" and not q.players.is_empty() and q.players.size() < q.max and not q.players.has(k):
+					_leave(k); _enter(k, q, true); return
+			if rooms.size() >= MAX_ROOMS: send(k, {t = "err", m = "Server is full"}); return
+			_leave(k); _enter(k, _create(c, {name = "Quick race", map = rng.randi() % Maps.LIST.size(), laps = 1, quick = true}), true)
 		"join":
 			var q: Dictionary = rooms.get(str(d.get("code", "")).to_upper().strip_edges(), {})
 			if q.is_empty(): send(k, {t = "err", m = "Room not found"})
 			elif q.state != "lobby": send(k, {t = "err", m = "That race has already started"})
 			elif q.players.size() >= q.max: send(k, {t = "err", m = "Room is full"})
 			else:
-				_leave(k); _enter(k, q)
+				_leave(k); _enter(k, q, bool(d.get("ready", false)))
 		"leave":
 			_leave(k)
 			if c.ses != "": sessions.erase(c.ses); _issue(k) # the old token is worthless from now on
@@ -255,9 +258,14 @@ func _msg(k: int, d: Dictionary) -> void:
 			else: _rejoin(k, q, bool(d.get("fresh", false)))
 		"ready":
 			if not r.is_empty() and r.state == "lobby":
-				r.players[k].ready = bool(d.get("on", false)); _push(r)
+				r.players[k].ready = bool(d.get("on", false))
+				if not r.players[k].ready: r.players[k].again = false
+				_push(r); _vote(r)
+		"again": # wants a rematch
+			if not r.is_empty() and r.state == "lobby":
+				r.players[k].ready = true; r.players[k].again = true; _push(r); _vote(r)
 		"opts":
-			if not r.is_empty() and r.host == k and r.state == "lobby":
+			if not r.is_empty() and r.host == k and r.state == "lobby" and not r.quick:
 				r.map = _map(d.get("map", r.map)); r.laps = clampi(int(d.get("laps", r.laps)), 1, 5); r.bots = clampi(int(d.get("bots", r.bots)), 0, 7); want_track(r.map); _push(r)
 		"start":
 			if not r.is_empty() and r.host == k and r.state == "lobby":
@@ -271,11 +279,20 @@ func _msg(k: int, d: Dictionary) -> void:
 		"emote": if not r.is_empty(): cast(r, {t = "emote", name = c.name, e = clampi(int(d.get("e", 0)), 0, 5)})
 		"ping": send(k, {t = "pong", c = int(d.get("c", 0)), s = now()})
 
+func _create(c: Dictionary, d: Dictionary) -> Dictionary:
+	var code := ""
+	while code == "" or rooms.has(code):
+		code = ""
+		for i in 4: code += "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"[rng.randi() % 32]
+	var q := {code = code, name = clean(d.get("name"), 20, c.name + "'s room"), host = 0, players = {}, map = _map(d.get("map", 0)), laps = clampi(int(d.get("laps", 2)), 1, 5), bots = clampi(int(d.get("bots", 0)), 0, 7), max = clampi(int(d.get("max", 8)), 2, MAX_PLAYERS), public = bool(d.get("public", true)), state = "lobby", go = 0, t = now(), states = {}, slots = [], results = [], held = {}, last = [], quick = bool(d.get("quick", false)), at = 0}
+	rooms[code] = q; want_track(q.map)
+	return q
+
 func _map(v: Variant) -> int:
 	var i := int(v)
 	return i if i >= 0 and i < Maps.LIST.size() else clampi(i, 1000, 999999)
 
-func _enter(k: int, r: Dictionary) -> void:
+func _enter(k: int, r: Dictionary, ready := false) -> void:
 	var c: Dictionary = clients[k]
 	for q in r.players.keys(): # same phone coming back on a new connection
 		if q != k and c.pid != "" and clients[q].pid == c.pid:
@@ -284,7 +301,7 @@ func _enter(k: int, r: Dictionary) -> void:
 			_kick(q)
 	if r.players.is_empty(): r.host = k
 	c.room = r.code
-	r.players[k] = {name = c.name, car = c.car, color = c.color, ready = false, loaded = false, slot = -1}
+	r.players[k] = {name = c.name, car = c.car, color = c.color, fid = c.fid, ready = ready, again = false, loaded = false, slot = -1}
 	_push(r)
 
 func _leave(k: int, dropped := false) -> void:
@@ -310,7 +327,7 @@ func _leave(k: int, dropped := false) -> void:
 		return
 	if r.host == k: r.host = r.players.keys()[0] # the new host also takes over the bots
 	if r.state != "lobby" and slot >= 0: _mark_gone(r, slot)
-	_push(r)
+	_push(r); _vote(r, true)
 
 func _mark_gone(r: Dictionary, slot: int) -> void:
 	r.states.erase(slot)
@@ -352,25 +369,44 @@ func _rejoin(k: int, r: Dictionary, fresh := false) -> void:
 	cast(r, {t = "away", slot = h.slot, on = false}, k)
 	_push(r)
 
+## Starts the rematch once someone asked for one and everybody still here is ready.
+func _vote(r: Dictionary, left := false) -> void:
+	var ps: Array = r.players.values()
+	if r.state != "lobby" or not ps.any(func(p: Dictionary) -> bool: return p.again): return
+	if ps.size() == 1 and (r.bots == 0 or left): return # the others went away: do not start without asking
+	if ps.all(func(p: Dictionary) -> bool: return p.ready): _start(r)
+
+## Quick races start by themselves. Whoever is not ready by then (still reading the last results) loses the seat.
+func _tick_quick(r: Dictionary) -> void:
+	var ps: Array = r.players.values()
+	if not ps.any(func(p: Dictionary) -> bool: return p.ready):
+		if r.at > 0: r.at = 0; _push(r)
+	elif r.at == 0: r.at = now() + QUICK; _push(r)
+	elif now() > r.at or (ps.size() == r.max and ps.all(func(p: Dictionary) -> bool: return p.ready)):
+		for k in r.players.keys():
+			if not r.players[k].ready: send(k, {t = "out", m = "The next race started without you"}); _leave(k, false)
+		if r.state == "lobby": _start(r)
+
 func _push(r: Dictionary) -> void:
+	if r.quick and r.state == "lobby": r.bots = maxi(QUICK_CARS - r.players.size(), 0)
 	var pl := []
 	for k in r.players:
 		var p: Dictionary = r.players[k]
-		pl.append({id = str(k), name = p.name, car = p.car, color = p.color, ready = p.ready, host = k == r.host})
-	cast(r, {t = "room", code = r.code, name = r.name, players = pl, map = r.map, laps = r.laps, bots = r.bots, max = r.max, state = r.state})
+		pl.append({id = str(k), name = p.name, car = p.car, color = p.color, fid = p.fid, ready = p.ready, again = p.again, host = k == r.host})
+	cast(r, {t = "room", code = r.code, name = r.name, players = pl, map = r.map, laps = r.laps, bots = r.bots, max = r.max, state = r.state, quick = r.quick, public = r.public, wait = maxi(r.at - now(), 0) if r.at > 0 else -1})
 
 func _start(r: Dictionary) -> void:
 	r.slots = []; r.states = {}; r.results = []; r.dist = {}; r.held = {}
 	var s := 0
 	for k in r.players:
 		var p: Dictionary = r.players[k]
-		p.loaded = false; p.slot = s
-		r.slots.append({slot = s, id = str(k), name = p.name, car = p.car, color = p.color, bot = false, gone = false, done = false})
+		p.loaded = false; p.again = false; p.slot = s
+		r.slots.append({slot = s, id = str(k), name = p.name, car = p.car, color = p.color, fid = p.fid, bot = false, gone = false, done = false})
 		s += 1
 	for i in mini(r.bots, MAX_PLAYERS - s):
 		r.slots.append({slot = s, id = "", name = NAMES[i], car = rng.randi() % Cars.LIST.size(), color = rng.randi() % Cars.PAINTS.size(), bot = true, gone = false, done = false})
 		s += 1
-	r.state = "loading"; r.t = now(); r.judge = null; want_track(r.map)
+	r.state = "loading"; r.at = 0; r.t = now(); r.judge = null; want_track(r.map)
 	cast(r, {t = "load", map = r.map, laps = r.laps, slots = r.slots})
 	_push(r)
 
@@ -388,7 +424,8 @@ func _go(r: Dictionary) -> void:
 	cast(r, {t = "go", at = r.go})
 
 func _tick_room(r: Dictionary) -> void:
-	if r.state == "loading":
+	if r.state == "lobby" and r.quick: _tick_quick(r)
+	elif r.state == "loading":
 		if now() - r.t > 60000: _go(r)
 		elif not r.players.is_empty(): _check_loaded(r)
 	elif r.state == "race" and r.first > 0 and now() - r.first > dnf: _end(r)
@@ -426,7 +463,7 @@ func _end(r: Dictionary) -> void:
 		var q: Dictionary = r.judge.cars[i]
 		if q.bad > 0: print("race %s slot %d refused %s" % [r.code, i, q.why])
 	r.state = "lobby"; r.last = r.results; r.held = {}; r.t = now()
-	for k in r.players: r.players[k].ready = false
+	for k in r.players: r.players[k].ready = false; r.players[k].again = false
 	cast(r, {t = "results", list = r.results})
 	_push(r)
 
