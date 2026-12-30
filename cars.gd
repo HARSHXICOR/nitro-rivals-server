@@ -16,11 +16,23 @@ const LIST := [
 	{id = "m3e30", maker = "BMW", name = "M3 (E30)", cls = "C", top = 235, speed = 0.60, accel = 0.62, grip = 0.94, nitro = 0.90, col = Color(0.80, 0.80, 0.78)},
 	{id = "civic", maker = "Honda", name = "Civic Type R", cls = "C", top = 225, speed = 0.57, accel = 0.60, grip = 1.0, nitro = 0.95, col = Color(0.80, 0.62, 0.02)},
 	{id = "golf1", maker = "Volkswagen", name = "Golf Mk1", cls = "C", top = 185, speed = 0.52, accel = 0.55, grip = 0.98, nitro = 1.0, col = Color(0.12, 0.42, 0.24)},
+	# reward cars (see Unlock); new cars go to the end, because apps and server name a car by its number
+	{id = "revuelto", maker = "Lamborghini", name = "Revuelto", cls = "S", top = 350, speed = 0.98, accel = 1.0, grip = 0.94, nitro = 0.85, col = Color(0.80, 0.20, 0.01), lock = "races"},
+	{id = "amggt", maker = "Mercedes-AMG", name = "GT", cls = "A", top = 304, speed = 0.86, accel = 0.88, grip = 0.86, nitro = 0.78, col = Color(0.0, 0.42, 0.55), lock = "days"},
 ]
+const OLD := 14 ## how many cars the apps before the reward cars know
 const PAINTS := [Color(0.78, 0.02, 0.02), Color(0.80, 0.22, 0.01), Color(0.82, 0.60, 0.02), Color(0.10, 0.45, 0.08), Color(0.02, 0.22, 0.16), Color(0.0, 0.42, 0.55), Color(0.02, 0.12, 0.55), Color(0.30, 0.04, 0.55), Color(0.80, 0.08, 0.35), Color(0.82, 0.83, 0.84), Color(0.30, 0.32, 0.34), Color(0.012, 0.012, 0.016)]
 
 static func get_car(i: int) -> Dictionary:
 	return LIST[posmod(i, LIST.size())]
+
+## Car numbers from class S to C, as shown in the garage.
+static func order() -> Array:
+	var o := range(LIST.size())
+	o.sort_custom(func(a: int, b: int) -> bool:
+		var x := "SABC".find(LIST[a].cls); var y := "SABC".find(LIST[b].cls)
+		return x < y if x != y else (a < b))
+	return o
 
 ## Top speed in game units (m/s) without nitro.
 static func vmax(i: int) -> float:

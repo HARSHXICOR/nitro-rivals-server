@@ -119,8 +119,8 @@ func cast(r: Dictionary, d: Dictionary, except := -1) -> void:
 		if k != except: send(k, d)
 
 func _join_server(key: int) -> void:
-	clients[key] = {name = "Racer", car = 0, color = -1, pid = "", ses = "", fid = "", room = "", bucket = 60.0, seen = now(), rtt = [], ping_at = 0, ping_n = 0}
-	send(key, {t = "hi", id = str(key), v = 2})
+	clients[key] = {name = "Racer", car = 0, color = -1, cars = Cars.OLD, pid = "", ses = "", fid = "", room = "", bucket = 60.0, seen = now(), rtt = [], ping_at = 0, ping_n = 0}
+	send(key, {t = "hi", id = str(key), v = 2, now = Time.get_unix_time_from_system()})
 
 func _drop(key: int) -> void:
 	if not clients.has(key): return
@@ -222,6 +222,7 @@ func _msg(k: int, d: Dictionary) -> void:
 			else: c.pid = ("old:" + str(d.get("pid", "")).left(24)) if str(d.get("pid", "")) != "" else ""
 			var fk := str(d.get("key", "")) # private to that phone; only its hash is ever passed on
 			c.fid = ("friend:" + fk).sha256_text().left(16) if fk.length() >= 32 and fk.length() <= 64 else ""
+			c.cars = clampi(int(d.get("cars", Cars.OLD)), Cars.OLD, Cars.LIST.size())
 			c.car = clampi(int(d.get("car", 0)), 0, Cars.LIST.size() - 1)
 			c.color = clampi(int(d.get("color", -1)), -1, Cars.PAINTS.size() - 1)
 			if not r.is_empty() and r.state == "lobby":
@@ -404,8 +405,9 @@ func _start(r: Dictionary) -> void:
 		p.loaded = false; p.again = false; p.slot = s
 		r.slots.append({slot = s, id = str(k), name = p.name, car = p.car, color = p.color, fid = p.fid, bot = false, gone = false, done = false})
 		s += 1
+	var known: int = r.players.keys().map(func(k: int) -> int: return clients[k].cars).min() # bots are driven by an app, so all must know the car
 	for i in mini(r.bots, MAX_PLAYERS - s):
-		r.slots.append({slot = s, id = "", name = NAMES[i], car = rng.randi() % Cars.LIST.size(), color = rng.randi() % Cars.PAINTS.size(), bot = true, gone = false, done = false})
+		r.slots.append({slot = s, id = "", name = NAMES[i], car = rng.randi() % known, color = rng.randi() % Cars.PAINTS.size(), bot = true, gone = false, done = false})
 		s += 1
 	r.state = "loading"; r.at = 0; r.t = now(); r.judge = null; want_track(r.map)
 	cast(r, {t = "load", map = r.map, laps = r.laps, slots = r.slots})
