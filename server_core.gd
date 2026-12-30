@@ -13,6 +13,7 @@ const MAX_ROOMS := 60
 const MAX_PLAYERS := 8
 const SESSION := 1800000 ## ms an unused session token stays valid
 const HOLD := 45000 ## ms a dropped player's place in a running race is kept
+const START := 8500 ## ms from everybody loaded to GO: the show on the starting grid (scripts/grid_cam.gd)
 const SILENT := 6000 ## ms without a packet before a racing player counts as dropped
 const BODY := 28 ## bytes per car state
 const QUICK := 15000 ## ms a quick race waits for more players
@@ -420,7 +421,7 @@ func _go(r: Dictionary) -> void:
 	r.judge = RaceJudge.new()
 	r.judge.setup(tracks[r.map], r.laps, r.slots)
 	for k in r.players: r.judge.set_rtt(_who(k), clients[k].rtt)
-	r.state = "race"; r.go = now() + 4000; r.first = 0
+	r.state = "race"; r.go = now() + START; r.first = 0
 	cast(r, {t = "go", at = r.go})
 
 func _tick_room(r: Dictionary) -> void:

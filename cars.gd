@@ -31,11 +31,17 @@ static func rating(i: int) -> int:
 	var c := get_car(i)
 	return int(round((c.speed * 0.35 + c.accel * 0.25 + c.grip * 0.2 + c.nitro * 0.2) * 1000.0))
 
+## Side view for the menus; UI.car_pic() paints it.
 static func thumb(i: int) -> Texture2D:
-	return load("res://assets/ui/car_%s.png" % get_car(i).id)
+	var t := AtlasTexture.new(); t.atlas = load("res://assets/ui/paint_%s.png" % get_car(i).id); t.region = Rect2(0, 0, 480, 220)
+	return t
 
 static func paint(car: int, c: int) -> Color:
 	return PAINTS[c] if c >= 0 and c < PAINTS.size() else get_car(car).col
+
+## Paint as a flat button colour: a little brighter than the raw value, as the lit car is.
+static func swatch(car: int, c: int) -> Color:
+	var p := paint(car, c); return Color(minf(p.r * 1.2, 1.0), minf(p.g * 1.2, 1.0), minf(p.b * 1.2, 1.0))
 
 static func meta(id: String) -> Dictionary:
 	return JSON.parse_string(FileAccess.get_file_as_string("res://assets/cars/%s.json" % id))
